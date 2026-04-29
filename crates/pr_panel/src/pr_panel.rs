@@ -1,4 +1,7 @@
+mod auth;
+mod checkout;
 mod github_pr;
+mod oauth;
 mod pr_detail;
 mod pr_panel_settings;
 
@@ -29,7 +32,7 @@ pub use github_pr::{
 };
 pub use pr_panel_settings::{PrListFilter, PrPanelSettings};
 
-use crate::pr_detail::PrDetailView;
+use crate::pr_detail::{PrDetailContext, PrDetailView};
 
 actions!(
     pr_panel,
@@ -46,6 +49,12 @@ actions!(
         SelectNext,
         /// Selects the previous pull request in the list.
         SelectPrevious,
+        /// Fetches and checks out the selected pull request as a local branch.
+        Checkout,
+        /// Sign in to GitHub to enable authenticated requests, posting comments, and reviewing PRs.
+        SignIn,
+        /// Sign out of GitHub and forget the stored token.
+        SignOut,
     ]
 );
 
@@ -82,6 +91,7 @@ pub struct PrPanel {
     selected_index: Option<usize>,
     loading: bool,
     error: Option<SharedString>,
+    auth_token: AuthToken,
 
     refresh_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -136,6 +146,7 @@ impl PrPanel {
             subscriptions.push(cx.observe_global::<SettingsStore>(|_, cx| cx.notify()));
 
             let filter = PrPanelSettings::get_global(cx).default_filter;
+            let auth_token = AuthToken::from_env_or_anonymous();
 
             let mut this = Self {
                 workspace: workspace_handle,
@@ -150,6 +161,7 @@ impl PrPanel {
                 selected_index: None,
                 loading: false,
                 error: None,
+                auth_token,
                 refresh_task: None,
                 _subscriptions: subscriptions,
             };
@@ -158,9 +170,9 @@ impl PrPanel {
         })
     }
 
-    fn refresh_state_and_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_state_and_data(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.recompute_state(cx);
-        self.refresh(window, cx);
+        self.refresh_internal(cx);
     }
 
     fn recompute_state(&mut self, cx: &mut Context<Self>) {
@@ -182,13 +194,56 @@ impl PrPanel {
                 }
             }
         };
+        let host_changed = match (&self.state, &new_state) {
+            (
+                PanelState::GitHub { api: a, .. },
+                PanelState::GitHub { api: b, .. },
+            ) => a.html_base != b.html_base,
+            (PanelState::GitHub { .. }, _) | (_, PanelState::GitHub { .. }) => true,
+            _ => false,
+        };
         self.state = new_state;
         self.prs.clear();
         self.selected_index = None;
         self.error = None;
+
+        if host_changed {
+            self.reload_auth_token(cx);
+        }
+    }
+
+    fn reload_auth_token(&mut self, cx: &mut Context<Self>) {
+        let host_base = match &self.state {
+            PanelState::GitHub { api, .. } => api.html_base.clone(),
+            _ => return,
+        };
+        let provider = zed_credentials_provider::global(cx);
+        let panel = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            auth::migrate_env_token_if_needed(provider.clone(), &host_base, cx).await;
+            let token = auth::read_token(provider, &host_base, cx)
+                .await
+                .ok()
+                .flatten();
+            let new_token = token.unwrap_or(AuthToken::Anonymous);
+            let _ = panel.update(cx, |this, cx| {
+                let was_anonymous = matches!(this.auth_token, AuthToken::Anonymous);
+                let is_now_anonymous = matches!(new_token, AuthToken::Anonymous);
+                this.auth_token = new_token;
+                cx.notify();
+                if was_anonymous != is_now_anonymous {
+                    this.refresh_internal(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_internal(cx);
+    }
+
+    fn refresh_internal(&mut self, cx: &mut Context<Self>) {
         let (api, owner, repo) = match &self.state {
             PanelState::GitHub { api, owner, repo } => {
                 (api.clone(), owner.clone(), repo.clone())
@@ -206,8 +261,8 @@ impl PrPanel {
 
         let filter = self.filter;
         let http = self.http_client.clone();
+        let token = self.auth_token.clone();
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
-            let token = api.auth_from_env();
             let result = api
                 .list_pull_requests(&owner, &repo, filter, 1, 50, &token, &http)
                 .await;
@@ -232,12 +287,12 @@ impl PrPanel {
         }));
     }
 
-    fn set_filter(&mut self, filter: PrListFilter, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_filter(&mut self, filter: PrListFilter, _window: &mut Window, cx: &mut Context<Self>) {
         if self.filter == filter {
             return;
         }
         self.filter = filter;
-        self.refresh(window, cx);
+        self.refresh_internal(cx);
     }
 
     fn open_selected_in_browser(
@@ -249,6 +304,133 @@ impl PrPanel {
         if let Some(pr) = self.selected_index.and_then(|i| self.prs.get(i)) {
             cx.open_url(pr.url.as_str());
         }
+    }
+
+    fn sign_in(&mut self, _: &SignIn, window: &mut Window, cx: &mut Context<Self>) {
+        let (host_base, _api) = match &self.state {
+            PanelState::GitHub { api, .. } => (api.html_base.clone(), api.clone()),
+            _ => {
+                self.error = Some("Open a GitHub repository to sign in.".into());
+                cx.notify();
+                return;
+            }
+        };
+        let client_id = match auth::resolve_client_id(None) {
+            Some(id) => id,
+            None => {
+                self.error = Some(
+                    "No GitHub OAuth client_id is configured. Use a personal access token instead."
+                        .into(),
+                );
+                cx.notify();
+                // Still surface the modal so users can paste a PAT.
+                String::new()
+            }
+        };
+        let flow = if host_base.host_str() == Some("github.com") {
+            oauth::DeviceFlow::for_github_com(client_id)
+        } else {
+            oauth::DeviceFlow::for_enterprise(host_base.clone(), client_id)
+        };
+        let credentials = zed_credentials_provider::global(cx);
+        let http = self.http_client.clone();
+        let workspace_handle = self.workspace.clone();
+        let panel = cx.weak_entity();
+        let on_signed_in = std::sync::Arc::new(move |token: AuthToken, cx: &mut App| {
+            let _ = panel.update(cx, |this, cx| {
+                this.auth_token = token;
+                this.refresh_internal(cx);
+                cx.notify();
+            });
+        });
+        let _ = workspace_handle.update(cx, |workspace, cx| {
+            auth::SignInModal::deploy(
+                workspace,
+                flow,
+                host_base,
+                http,
+                credentials,
+                on_signed_in,
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn sign_out(&mut self, _: &SignOut, _window: &mut Window, cx: &mut Context<Self>) {
+        let host_base = match &self.state {
+            PanelState::GitHub { api, .. } => api.html_base.clone(),
+            _ => return,
+        };
+        let credentials = zed_credentials_provider::global(cx);
+        let panel = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let _ = auth::delete_token(credentials, &host_base, cx).await;
+            let _ = panel.update(cx, |this, cx| {
+                this.auth_token = AuthToken::Anonymous;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn checkout_selected(&mut self, _: &Checkout, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pr) = self
+            .selected_index
+            .and_then(|i| self.prs.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.checkout_pr(pr, window, cx);
+    }
+
+    fn checkout_pr(
+        &mut self,
+        pr: PullRequestSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.project.read(cx).active_repository(cx) else {
+            self.error = Some("No active repository to check out into.".into());
+            cx.notify();
+            return;
+        };
+        let work_directory = repo.read(cx).work_directory_abs_path.clone();
+        let workspace = self.workspace.clone();
+
+        let pr_number = pr.number;
+        cx.spawn_in(window, async move |this, cx| {
+            let result =
+                checkout::checkout_pull_request(repo, work_directory, pr_number, "origin", cx)
+                    .await;
+            match result {
+                Ok(branch_name) => {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        let toast = notifications::status_toast::StatusToast::new(
+                            format!("Checked out PR #{pr_number} as {branch_name}"),
+                            cx,
+                            |this, _cx| {
+                                this.icon(
+                                    Icon::new(IconName::GitBranch)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            },
+                        );
+                        workspace.toggle_status_toast(toast, cx);
+                    });
+                }
+                Err(err) => {
+                    log::error!("checkout PR #{pr_number} failed: {err:#}");
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(format!("Checkout failed: {err}").into());
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
@@ -297,11 +479,19 @@ impl PrPanel {
         };
         let workspace = self.workspace.clone();
         let http = self.http_client.clone();
+        let auth_token = self.auth_token.clone();
         cx.spawn_in(window, async move |_this, cx| {
-            let loaded = PrDetailView::fetch(pr, api, owner, repo, http).await;
+            let ctx = PrDetailContext {
+                api,
+                owner,
+                repo,
+                http_client: http,
+                auth_token,
+            };
+            let loaded = PrDetailView::fetch(pr, &ctx).await;
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    let item = cx.new(|cx| PrDetailView::from_loaded(loaded, cx));
+                    let item = cx.new(|cx| PrDetailView::from_loaded(loaded, ctx, window, cx));
                     workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
                 })
                 .ok();
@@ -476,6 +666,9 @@ impl Render for PrPanel {
             .on_action(cx.listener(Self::open_selected_in_browser))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::checkout_selected))
+            .on_action(cx.listener(Self::sign_in))
+            .on_action(cx.listener(Self::sign_out))
             .on_action(cx.listener(|this, _: &Refresh, window, cx| this.refresh(window, cx)))
             .size_full()
             .child(self.render_filter_bar(window, cx))

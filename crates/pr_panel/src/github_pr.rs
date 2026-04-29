@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, bail};
 use futures::AsyncReadExt;
 use http_client::{AsyncBody, HttpClient, HttpRequestExt, Request};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use settings_content::PrListFilter;
 use url::Url;
 
@@ -14,7 +14,7 @@ pub enum AuthToken {
 }
 
 impl AuthToken {
-    fn from_env() -> Self {
+    pub fn from_env_or_anonymous() -> Self {
         match std::env::var("GITHUB_TOKEN") {
             Ok(token) if !token.is_empty() => AuthToken::Bearer(token),
             _ => AuthToken::Anonymous,
@@ -45,9 +45,6 @@ impl GithubPrApi {
         })
     }
 
-    pub fn auth_from_env(&self) -> AuthToken {
-        AuthToken::from_env()
-    }
 
     pub async fn list_pull_requests(
         &self,
@@ -116,6 +113,92 @@ impl GithubPrApi {
         Ok(raw.into_iter().map(ChangedFile::from).collect())
     }
 
+    pub async fn fetch_reviews(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u32,
+        token: &AuthToken,
+        client: &Arc<dyn HttpClient>,
+    ) -> Result<Vec<Review>> {
+        let url = self
+            .api_base
+            .join(&format!("repos/{owner}/{repo}/pulls/{number}/reviews"))?;
+        let raw: Vec<RawReview> = self.get_json(url, token, client).await?;
+        Ok(raw.into_iter().map(Review::from).collect())
+    }
+
+    pub async fn fetch_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u32,
+        token: &AuthToken,
+        client: &Arc<dyn HttpClient>,
+    ) -> Result<Vec<ReviewComment>> {
+        let url = self
+            .api_base
+            .join(&format!("repos/{owner}/{repo}/pulls/{number}/comments"))?;
+        let raw: Vec<RawReviewComment> = self.get_json(url, token, client).await?;
+        Ok(raw.into_iter().map(ReviewComment::from).collect())
+    }
+
+    pub async fn fetch_issue_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u32,
+        token: &AuthToken,
+        client: &Arc<dyn HttpClient>,
+    ) -> Result<Vec<IssueComment>> {
+        let url = self
+            .api_base
+            .join(&format!("repos/{owner}/{repo}/issues/{number}/comments"))?;
+        let raw: Vec<RawIssueComment> = self.get_json(url, token, client).await?;
+        Ok(raw.into_iter().map(IssueComment::from).collect())
+    }
+
+    pub async fn post_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u32,
+        body: String,
+        token: &AuthToken,
+        client: &Arc<dyn HttpClient>,
+    ) -> Result<IssueComment> {
+        let url = self
+            .api_base
+            .join(&format!("repos/{owner}/{repo}/issues/{number}/comments"))?;
+        let raw: RawIssueComment = self
+            .post_json(url, token, client, &CommentRequest { body })
+            .await?;
+        Ok(raw.into())
+    }
+
+    pub async fn submit_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u32,
+        event: ReviewEvent,
+        body: String,
+        commit_id: Option<String>,
+        token: &AuthToken,
+        client: &Arc<dyn HttpClient>,
+    ) -> Result<Review> {
+        let url = self
+            .api_base
+            .join(&format!("repos/{owner}/{repo}/pulls/{number}/reviews"))?;
+        let payload = ReviewRequest {
+            event: event.as_str(),
+            body,
+            commit_id,
+        };
+        let raw: RawReview = self.post_json(url, token, client, &payload).await?;
+        Ok(raw.into())
+    }
+
     async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
         url: Url,
@@ -147,6 +230,170 @@ impl GithubPrApi {
 
         serde_json::from_slice(&body)
             .with_context(|| format!("failed to deserialize GitHub response from {url}"))
+    }
+
+    async fn post_json<P: Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        url: Url,
+        token: &AuthToken,
+        client: &Arc<dyn HttpClient>,
+        payload: &P,
+    ) -> Result<T> {
+        let bearer = match token {
+            AuthToken::Bearer(t) => t.clone(),
+            AuthToken::Anonymous => {
+                bail!("authentication required to write to GitHub")
+            }
+        };
+        let json = serde_json::to_vec(payload)?;
+        let request = Request::post(url.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "Zed")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {bearer}"))
+            .follow_redirects(http_client::RedirectPolicy::FollowAll);
+
+        let mut response = client
+            .send(request.body(AsyncBody::from(json))?)
+            .await
+            .with_context(|| format!("error posting to {url}"))?;
+
+        let mut body = Vec::new();
+        response.body_mut().read_to_end(&mut body).await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&body);
+            bail!("GitHub API request failed ({status}): {text}");
+        }
+
+        serde_json::from_slice(&body)
+            .with_context(|| format!("failed to deserialize GitHub response from {url}"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewEvent {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+impl ReviewEvent {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReviewEvent::Comment => "COMMENT",
+            ReviewEvent::Approve => "APPROVE",
+            ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Review {
+    pub id: u64,
+    pub author_login: String,
+    pub state: String,
+    pub body: String,
+    pub submitted_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewComment {
+    pub id: u64,
+    pub author_login: String,
+    pub body: String,
+    pub path: String,
+    pub created_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IssueComment {
+    pub id: u64,
+    pub author_login: String,
+    pub body: String,
+    pub created_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Serialize)]
+struct CommentRequest {
+    body: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ReviewRequest {
+    event: &'static str,
+    body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReview {
+    id: u64,
+    user: Option<RawUser>,
+    state: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    submitted_at: Option<time::OffsetDateTime>,
+}
+
+impl From<RawReview> for Review {
+    fn from(raw: RawReview) -> Self {
+        Self {
+            id: raw.id,
+            author_login: raw.user.map(|u| u.login).unwrap_or_else(|| "ghost".into()),
+            state: raw.state,
+            body: raw.body.unwrap_or_default(),
+            submitted_at: raw.submitted_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewComment {
+    id: u64,
+    user: Option<RawUser>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    created_at: Option<time::OffsetDateTime>,
+}
+
+impl From<RawReviewComment> for ReviewComment {
+    fn from(raw: RawReviewComment) -> Self {
+        Self {
+            id: raw.id,
+            author_login: raw.user.map(|u| u.login).unwrap_or_else(|| "ghost".into()),
+            body: raw.body,
+            path: raw.path,
+            created_at: raw.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIssueComment {
+    id: u64,
+    user: Option<RawUser>,
+    #[serde(default)]
+    body: String,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    created_at: Option<time::OffsetDateTime>,
+}
+
+impl From<RawIssueComment> for IssueComment {
+    fn from(raw: RawIssueComment) -> Self {
+        Self {
+            id: raw.id,
+            author_login: raw.user.map(|u| u.login).unwrap_or_else(|| "ghost".into()),
+            body: raw.body,
+            created_at: raw.created_at,
+        }
     }
 }
 
