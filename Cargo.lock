@@ -13241,6 +13241,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "pr_panel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "client",
+ "credentials_provider",
+ "db",
+ "editor",
+ "futures 0.3.32",
+ "git",
+ "git_hosting_providers",
+ "gpui",
+ "http_client",
+ "log",
+ "markdown",
+ "menu",
+ "notifications",
+ "panel",
+ "project",
+ "schemars 1.0.4",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "settings",
+ "settings_content",
+ "smol",
+ "theme",
+ "time",
+ "ui",
+ "url",
+ "util",
+ "workspace",
+ "zed_credentials_provider",
+]
+
+[[package]]
 name = "precomputed-hash"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -22452,6 +22488,7 @@ dependencies = [
  "paths",
  "picker",
  "pkg-config",
+ "pr_panel",
  "pretty_assertions",
  "profiling",
  "project",

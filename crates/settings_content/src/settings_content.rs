@@ -170,6 +170,8 @@ pub struct SettingsContent {
 
     pub outline_panel: Option<OutlinePanelSettingsContent>,
 
+    pub pr_panel: Option<PrPanelSettingsContent>,
+
     pub project_panel: Option<ProjectPanelSettingsContent>,
 
     /// Configuration for the Message Editor
@@ -1003,6 +1005,39 @@ pub struct OutlinePanelSettingsContent {
     ///
     /// Default: 100
     pub expand_outlines_with_depth: Option<usize>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct PrPanelSettingsContent {
+    /// Whether to show the pull request panel button in the status bar.
+    ///
+    /// Default: true
+    pub button: Option<bool>,
+    /// Customize default width (in pixels) taken by the pull request panel.
+    ///
+    /// Default: 320
+    #[serde(serialize_with = "crate::serialize_optional_f32_with_two_decimal_places")]
+    pub default_width: Option<f32>,
+    /// The position of the pull request panel.
+    ///
+    /// Default: right
+    pub dock: Option<DockSide>,
+    /// The default filter applied to the pull request list.
+    ///
+    /// Default: open
+    pub default_filter: Option<PrListFilter>,
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PrListFilter {
+    #[default]
+    Open,
+    Closed,
+    All,
 }
 
 #[derive(

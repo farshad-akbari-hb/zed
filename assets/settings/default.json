@@ -921,6 +921,18 @@
     // Set to 0 to collapse all items that have children, 1 or higher to collapse items at that depth or deeper.
     "expand_outlines_with_depth": 100,
   },
+  "pr_panel": {
+    // Whether to show the pull request panel button in the status bar.
+    "button": true,
+    // Default width of the pull request panel.
+    "default_width": 320,
+    // Where to dock the pull request panel. Can be 'left' or 'right'.
+    "dock": "right",
+    // The default filter applied to the pull request list.
+    //
+    // Choices: open, closed, all
+    "default_filter": "open",
+  },
   "collaboration_panel": {
     // Whether to show the collaboration panel button in the status bar.
     "button": true,
